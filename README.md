@@ -8,6 +8,7 @@ It consists of the following components:
 - **Runner configuration:** Create a `gitlab-runner.toml` configuration file containing the instantiated configuration for all gitlab-runner instances.
 - **Custom executor:** Provide a custom executor for the `apptainer`/`singularity` HPC container runtime, which mirrors the behavior of the `docker` executor, pulling an image from a container registry and executing `gitlab-runner` job steps inside the container.
 - **Runner launch:** Regularly poll the list of pending jobs for a GitLab project. For each job, attempt to match its tags against the tags of your runner instances. If you have a matching instance, run a custom command (e.g. `sbatch`) to dispatch a `gitlab-runner run-single` command to your HPC system's batch queue.
+  A launched runner takes whichever matching job GitLab hands out, or none, so if `[launch.count]` is configured, a job that is still pending once no launch of its runner is active anymore is launched again.
 
 ## Compiling the project
 
@@ -80,7 +81,8 @@ timeout = 300
 # The number of jobs to launch in a single launch command, will NOT be variable-expanded
 group_size = 1
 
-# Command to count the active launches of a runner, required if any runner sets max_launches
+# Command to count the active launches of a runner, required if any runner sets max_launches.
+# If set, jobs that are still pending after all launches of their runner ended are launched again.
 [launch.count]
 # Executable name or path, will be variable-expanded.
 # It needs to print one line per active launch of the runner $NAME, empty lines are ignored.

@@ -130,7 +130,8 @@ pub struct GitLabLaunchConfig {
     #[serde(default = "one")]
     /// The number of jobs to launch in a single launch command, will NOT be variable-expanded
     pub group_size: usize,
-    /// Command to count the active launches of a runner, required if any runner sets max_launches
+    /// Command to count the active launches of a runner, required if any runner sets max_launches.
+    /// If set, jobs that are still pending after all launches of their runner ended are launched again.
     pub count: Option<GitLabLaunchCountConfig>,
 }
 

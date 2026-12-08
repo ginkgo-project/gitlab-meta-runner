@@ -1,7 +1,7 @@
 use async_std::future;
 use itertools::{Either, Itertools};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fmt::Display,
     time::{Duration, Instant},
     u32,
@@ -26,6 +26,7 @@ use crate::{
         is_access_failure, retry_delay, AccessFailureTracker, PermanentError, ACCESS_FAILURE_GRACE,
     },
     gitlab_wrap::{fetch_pending_project_jobs, fetch_project, init_client, Job, Project},
+    handled::{HandledJobs, PollOutcome},
     template::expand_launch_config_template,
 };
 
@@ -35,7 +36,7 @@ struct MetaRunnerState {
     config: GitLabRunnersConfig,
     client: AsyncGitlab,
     project: Project,
-    successful_job_ids: HashSet<u64>,
+    handled: HandledJobs,
 }
 
 fn read_runner_config(paths: &cli::Paths) -> anyhow::Result<GitLabRunnersConfig> {
@@ -65,7 +66,7 @@ fn new_state(
         config,
         client,
         project,
-        successful_job_ids: HashSet::new(),
+        handled: HandledJobs::default(),
     }
 }
 
@@ -171,62 +172,72 @@ async fn count_active_launches(
     Ok(parse_count_output(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Free job slots of every runner instance with a launch limit that could take one of the jobs.
-/// Runner instances whose active launches can't be counted get no free slots.
-async fn count_free_slots(
-    paths: &cli::Paths,
-    state: &MetaRunnerState,
-    jobs: &[Job],
-    group_size: usize,
-) -> HashMap<String, usize> {
-    let limited: BTreeSet<&String> = jobs
-        .iter()
-        .flat_map(|job| candidates(&state.config.runners, job))
+/// Runner instances with a launch limit that could take one of the jobs
+fn limited_runners<'a>(config: &'a GitLabRunnersConfig, jobs: &[Job]) -> BTreeSet<&'a String> {
+    jobs.iter()
+        .flat_map(|job| candidates(&config.runners, job))
         .filter(|(_, instance)| instance.max_launches.is_some())
         .map(|(name, _)| name)
-        .collect();
-    join_all(limited.into_iter().map(|name| async move {
-        let instance = &state.config.runners[name];
-        let max_launches = instance.max_launches.unwrap_or(0);
-        let active =
-            match expand_launch_config_template(paths, &state.config, name, instance, group_size) {
-                Ok(GitLabLaunchConfig {
-                    count: Some(count),
-                    workdir,
-                    ..
-                }) => count_active_launches(&count, workdir.as_deref()).await,
-                Ok(_) => Err(anyhow!("Missing [launch.count] configuration")),
-                Err(e) => Err(e),
-            };
-        let free = match active {
+        .collect()
+}
+
+/// Active launches of the given runner instances.
+/// Runner instances whose active launches can't be counted are missing from the result.
+async fn count_launches(
+    paths: &cli::Paths,
+    config: &GitLabRunnersConfig,
+    names: BTreeSet<&String>,
+    group_size: usize,
+) -> HashMap<String, usize> {
+    join_all(names.into_iter().map(|name| async move {
+        let instance = &config.runners[name];
+        let active = match expand_launch_config_template(paths, config, name, instance, group_size)
+        {
+            Ok(GitLabLaunchConfig {
+                count: Some(count),
+                workdir,
+                ..
+            }) => count_active_launches(&count, workdir.as_deref()).await,
+            Ok(_) => Err(anyhow!("Missing [launch.count] configuration")),
+            Err(e) => Err(e),
+        };
+        match active {
             Ok(active) => {
-                debug!(
-                    "Runner {} has {} of {} launches active",
-                    name, active, max_launches
-                );
-                free_slots(max_launches, active, group_size)
+                debug!("Runner {} has {} launches active", name, active);
+                Some((name.clone(), active))
             }
             Err(e) => {
                 error!(
-                    "Failed counting active launches of runner {}, treating it as full: {:?}",
+                    "Failed counting active launches of runner {}: {:?}",
                     name, e
                 );
-                0
+                None
             }
-        };
-        (name.clone(), free)
+        }
     }))
     .await
     .into_iter()
+    .flatten()
     .collect()
 }
 
-/// Job IDs that should not be dispatched again: successfully launched and unmatched jobs.
-/// Deferred jobs are left out, so they are retried on the next poll.
-fn handled_job_ids(launched: impl IntoIterator<Item = u64>, unmatched: &[Job]) -> Vec<u64> {
-    launched
-        .into_iter()
-        .chain(unmatched.iter().map(|job| job.id))
+/// Free job slots of the given runner instances with a launch limit.
+/// Runner instances whose active launches couldn't be counted are treated as full.
+fn count_free_slots(
+    config: &GitLabRunnersConfig,
+    limited: &BTreeSet<&String>,
+    active: &HashMap<String, usize>,
+    group_size: usize,
+) -> HashMap<String, usize> {
+    limited
+        .iter()
+        .map(|name| {
+            let max_launches = config.runners[*name].max_launches.unwrap_or(0);
+            let free = active
+                .get(*name)
+                .map_or(0, |active| free_slots(max_launches, *active, group_size));
+            ((*name).clone(), free)
+        })
         .collect()
 }
 
@@ -314,22 +325,54 @@ impl Display for PrintableJobVec<'_> {
     }
 }
 
-async fn run_impl(paths: &cli::Paths, state: &MetaRunnerState) -> anyhow::Result<Vec<u64>> {
-    let jobs: Vec<Job> = fetch_pending_project_jobs(&state.client, &state.project)
-        .await?
-        .into_iter()
-        .filter(|job| !state.successful_job_ids.contains(&job.id))
-        .collect();
+async fn run_impl(paths: &cli::Paths, state: &MetaRunnerState) -> anyhow::Result<PollOutcome> {
+    let pending: Vec<Job> = fetch_pending_project_jobs(&state.client, &state.project).await?;
+    Ok(dispatch(paths, &state.config, &state.handled, pending).await)
+}
+
+/// Launches runners for the pending jobs that were not dispatched yet or are stranded
+async fn dispatch(
+    paths: &cli::Paths,
+    config: &GitLabRunnersConfig,
+    handled: &HandledJobs,
+    pending: Vec<Job>,
+) -> PollOutcome {
     // this unwrap can't fail because we ran check_config::check
-    let group_size = state.config.launch.as_ref().unwrap().group_size;
-    let free = count_free_slots(paths, state, &jobs, group_size).await;
+    let launch = config.launch.as_ref().unwrap();
+    let group_size = launch.group_size;
+    let limited = limited_runners(config, &pending);
+    let mut counted = limited.clone();
+    if launch.count.is_some() {
+        counted.extend(handled.launched_runners(&pending));
+    }
+    let active = count_launches(paths, config, counted, group_size).await;
+    let released = handled.stranded(&pending, &active);
+    if !released.is_empty() {
+        info!(
+            "No launch of their runner is active anymore, dispatching jobs {} again",
+            PrintableJobVec {
+                jobs: &pending
+                    .iter()
+                    .filter(|job| released.contains(&job.id))
+                    .collect()
+            }
+        );
+    }
+    let jobs: Vec<Job> = pending
+        .into_iter()
+        .filter(|job| !handled.contains(job.id) || released.contains(&job.id))
+        .collect();
+    let free = count_free_slots(config, &limited, &active, group_size);
     let Assignment {
         assigned,
         deferred,
         unmatched,
-    } = assign_jobs(&state.config.runners, jobs, &free);
+    } = assign_jobs(&config.runners, jobs, &free);
     for job in &unmatched {
-        debug!("Could not find a suitable runner for pending job {:?}", job);
+        warn!(
+            "No runner matches job {} ({}) with tags {:?}, it will not be dispatched until restart",
+            job.name, job.id, job.tags
+        );
     }
     if !deferred.is_empty() {
         info!(
@@ -363,14 +406,9 @@ async fn run_impl(paths: &cli::Paths, state: &MetaRunnerState) -> anyhow::Result
                     .map(|chunk| {
                         let count = chunk.count();
                         async move {
-                            let instantiated_config = expand_launch_config_template(
-                                paths,
-                                &state.config,
-                                name,
-                                instance,
-                                count,
-                            )
-                            .unwrap(); // this can't fail because we ran check_config::check
+                            let instantiated_config =
+                                expand_launch_config_template(paths, config, name, instance, count)
+                                    .unwrap(); // this can't fail because we ran check_config::check
                             launch_runner(&instantiated_config).await
                         }
                     }),
@@ -399,7 +437,11 @@ async fn run_impl(paths: &cli::Paths, state: &MetaRunnerState) -> anyhow::Result
                 name,
                 PrintableJobVec { jobs: &success_vec }
             );
-            successful.extend(success_vec.into_iter().map(|job| job.id));
+            successful.extend(
+                success_vec
+                    .into_iter()
+                    .map(|job| (job.id, name.to_string())),
+            );
         }
         for f in failure {
             error!(
@@ -413,7 +455,11 @@ async fn run_impl(paths: &cli::Paths, state: &MetaRunnerState) -> anyhow::Result
         }
     }
     // ignore any jobs that we couldn't find a runner for, but retry deferred jobs
-    Ok(handled_job_ids(successful, &unmatched))
+    PollOutcome {
+        released,
+        launched: successful,
+        unmatched: unmatched.iter().map(|job| job.id).collect(),
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 8)]
@@ -441,11 +487,9 @@ pub async fn run(paths: cli::Paths) -> anyhow::Result<()> {
             info!("Polling for jobs...");
             let result = future::timeout(poll_duration, run_impl(&paths, &state)).await;
             match result {
-                Ok(Ok(new_successful_jobs)) => {
+                Ok(Ok(outcome)) => {
                     access_failures.record_success();
-                    state
-                        .successful_job_ids
-                        .extend(new_successful_jobs.into_iter())
+                    state.handled.apply(outcome)
                 }
                 Ok(Err(e)) => {
                     if is_access_failure(&e) && access_failures.record_failure(Instant::now()) {
@@ -479,9 +523,10 @@ pub async fn run_single(paths: &cli::Paths) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::GitLabLaunchCountConfig;
+    use crate::config::{get_example_config, GitLabLaunchCountConfig, GitLabRunnerInstance};
     use crate::failure::{exit_code, PermanentError, EXIT_PERMANENT};
     use std::future::pending;
+    use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     fn count_config(
@@ -530,19 +575,6 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
-    #[test]
-    fn deferred_jobs_not_handled() {
-        let unmatched = vec![Job {
-            id: 3,
-            name: "status".into(),
-            tags: vec!["status-jobs".into()],
-        }];
-        // job 4 was deferred: it is neither launched nor unmatched, so it must stay pending
-        let handled = handled_job_ids(vec![1, 2], &unmatched);
-        assert_eq!(handled, vec![1, 2, 3]);
-        assert!(!handled.contains(&4));
-    }
-
     #[tokio::test]
     async fn supervise_returns_task_error() {
         let task = tokio::spawn(async {
@@ -582,5 +614,192 @@ mod tests {
         let result = supervise(task, async {}, cancel.clone()).await;
         assert!(result.is_ok(), "{:?}", result);
         assert!(cancel.is_cancelled());
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitlab-meta-runner-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_paths(dir: &Path) -> cli::Paths {
+        cli::Paths {
+            config_file: dir.join("config.toml"),
+            data_dir: dir.to_owned(),
+            generated_config_file: None,
+        }
+    }
+
+    /// A single runner `cpu`: each launch appends its name to `launches` in `dir`,
+    /// and its active launches are the lines of `active-cpu` in `dir`
+    fn poll_config(dir: &Path, max_launches: Option<usize>, count: bool) -> GitLabRunnersConfig {
+        let dir = dir.to_str().unwrap();
+        let mut config = get_example_config();
+        config.runners = [(
+            "cpu".to_owned(),
+            GitLabRunnerInstance {
+                tags: vec!["cpu".into()],
+                launch_priority: None,
+                match_priority: None,
+                max_launches,
+                config_variables: HashMap::new(),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let launch = config.launch.as_mut().unwrap();
+        launch.executable = "sh".into();
+        launch.args = vec!["-c".into(), format!("echo $NAME >> {}/launches", dir)];
+        launch.stdin = None;
+        launch.workdir = None;
+        launch.count =
+            count.then(|| count_config("cat", &[&format!("{}/active-$NAME", dir)], None));
+        config
+    }
+
+    fn set_active(dir: &Path, launches: usize) {
+        std::fs::write(dir.join("active-cpu"), "1\n".repeat(launches)).unwrap();
+    }
+
+    fn launches(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("launches")).map_or(0, |s| s.lines().count())
+    }
+
+    fn cpu_jobs(ids: &[u64]) -> Vec<Job> {
+        ids.iter()
+            .map(|id| Job {
+                id: *id,
+                name: format!("job-{}", id),
+                tags: vec!["cpu".into()],
+            })
+            .collect()
+    }
+
+    fn launched(ids: &[u64]) -> Vec<(u64, String)> {
+        ids.iter().map(|id| (*id, "cpu".to_owned())).collect()
+    }
+
+    #[tokio::test]
+    async fn stranded_job_is_launched_again() {
+        let dir = test_dir("stranded");
+        let paths = test_paths(&dir);
+        let config = poll_config(&dir, None, true);
+        let mut handled = HandledJobs::default();
+
+        set_active(&dir, 0);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert_eq!(outcome.launched, launched(&[1]));
+        handled.apply(outcome);
+
+        // the launch is queued or running, so it may still take the job
+        set_active(&dir, 1);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert!(outcome.released.is_empty());
+        assert!(outcome.launched.is_empty());
+        handled.apply(outcome);
+        assert_eq!(launches(&dir), 1);
+
+        // the launch ended and the job is still pending
+        set_active(&dir, 0);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert_eq!(outcome.released, vec![1]);
+        assert_eq!(outcome.launched, launched(&[1]));
+        handled.apply(outcome);
+        assert_eq!(launches(&dir), 2);
+
+        // the new launch is active, so the job is left to it
+        set_active(&dir, 1);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert!(outcome.launched.is_empty());
+        assert_eq!(launches(&dir), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_taken_by_its_launch_is_not_launched_again() {
+        let dir = test_dir("taken");
+        let paths = test_paths(&dir);
+        let config = poll_config(&dir, None, true);
+        let mut handled = HandledJobs::default();
+
+        set_active(&dir, 0);
+        handled.apply(dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await);
+        // the job is running now, so it is no longer pending once its launch has ended
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[])).await;
+        assert!(outcome.released.is_empty());
+        assert!(outcome.launched.is_empty());
+        assert_eq!(launches(&dir), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stranded_jobs_respect_the_launch_limit() {
+        let dir = test_dir("limit");
+        let paths = test_paths(&dir);
+        let config = poll_config(&dir, Some(1), true);
+        let mut handled = HandledJobs::default();
+
+        set_active(&dir, 0);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert_eq!(outcome.launched, launched(&[1]));
+        handled.apply(outcome);
+
+        // job 2 waits for a free slot while the launch for job 1 is active
+        set_active(&dir, 1);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1, 2])).await;
+        assert!(outcome.launched.is_empty());
+        handled.apply(outcome);
+
+        // the launch took no job: the older job 1 gets the free slot
+        set_active(&dir, 0);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1, 2])).await;
+        assert_eq!(outcome.released, vec![1]);
+        assert_eq!(outcome.launched, launched(&[1]));
+        handled.apply(outcome);
+        assert_eq!(launches(&dir), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launched_job_is_not_launched_again_without_count() {
+        let dir = test_dir("nocount");
+        let paths = test_paths(&dir);
+        let config = poll_config(&dir, None, false);
+        let mut handled = HandledJobs::default();
+
+        handled.apply(dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await);
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert!(outcome.released.is_empty());
+        assert!(outcome.launched.is_empty());
+        assert_eq!(launches(&dir), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn launched_job_is_kept_if_its_runner_cannot_be_counted() {
+        let dir = test_dir("countfails");
+        let paths = test_paths(&dir);
+        let config = poll_config(&dir, None, true);
+        let mut handled = HandledJobs::default();
+
+        set_active(&dir, 0);
+        handled.apply(dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await);
+        // a failing count must not be mistaken for no active launches
+        std::fs::remove_file(dir.join("active-cpu")).unwrap();
+        let outcome = dispatch(&paths, &config, &handled, cpu_jobs(&[1])).await;
+        assert!(outcome.released.is_empty());
+        assert!(outcome.launched.is_empty());
+        assert_eq!(launches(&dir), 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

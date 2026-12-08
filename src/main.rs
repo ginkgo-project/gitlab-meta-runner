@@ -18,6 +18,8 @@ mod failure;
 mod gitlab_config;
 /// All functions related to the GitLab API
 mod gitlab_wrap;
+/// Bookkeeping of pending jobs that were already dispatched
+mod handled;
 /// Implementation of the meta-runner for dispatching gitlab-runner run-single tasks
 mod run;
 /// All functions related to template instantiation/variable expansion
