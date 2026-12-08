@@ -369,7 +369,10 @@ async fn dispatch(
         unmatched,
     } = assign_jobs(&config.runners, jobs, &free);
     for job in &unmatched {
-        debug!("Could not find a suitable runner for pending job {:?}", job);
+        warn!(
+            "No runner matches job {} ({}) with tags {:?}, it will not be dispatched until restart",
+            job.name, job.id, job.tags
+        );
     }
     if !deferred.is_empty() {
         info!(
